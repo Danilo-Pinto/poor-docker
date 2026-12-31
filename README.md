@@ -38,7 +38,7 @@ the background. Supported images: `alpine` and `node:alpine` (aliases:
 `alpine:latest`, `node`, `node:latest`). There is no registry behind
 this: every image is the Alpine minirootfs (aarch64 on phones),
 downloaded once and cached in `~/.poor-docker/images/`; `node` images
-run `apk add --no-cache nodejs` inside the container on start.
+run `apk add --no-cache nodejs npm` inside the container on start.
 
 ```sh
 # Pull Alpine (first time only), create + start in the background.

@@ -40,15 +40,15 @@ from pathlib import Path
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 
 # Supported images. Every image is the Alpine minirootfs; "node" images
-# additionally run `apk add nodejs` inside the container on start.
+# additionally run `apk add nodejs npm` inside the container on start.
 # This is not a registry: there are no layers, tags are just aliases.
 ALPINE_VERSION = "3.20.3"
 IMAGES = {
     "alpine": {"packages": []},
     "alpine:latest": {"packages": []},
-    "node": {"packages": ["nodejs"]},
-    "node:alpine": {"packages": ["nodejs"]},
-    "node:latest": {"packages": ["nodejs"]},
+    "node": {"packages": ["nodejs", "npm"]},
+    "node:alpine": {"packages": ["nodejs", "npm"]},
+    "node:latest": {"packages": ["nodejs", "npm"]},
 }
 # Keep the container alive in the background when no command is given.
 DEFAULT_COMMAND = ["/bin/sh", "-c", "exec tail -f /dev/null"]

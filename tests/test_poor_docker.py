@@ -319,7 +319,7 @@ class MiniDockerTest(unittest.TestCase):
         state = self.state(name)
         self.assertEqual(state["image"], "node:alpine")
         # apk step is part of the recorded container command.
-        self.assertIn("apk add --no-cache nodejs", state["command"][2])
+        self.assertIn("apk add --no-cache nodejs npm", state["command"][2])
         self.assertIn("node-alpine-1", self.cli("ps").stdout)
 
     def test_run_image_with_name_and_custom_command(self):
@@ -393,7 +393,7 @@ class MiniDockerTest(unittest.TestCase):
         self.assertIn("-r", seen["argv"])
         self.assertNotIn("-R", seen["argv"])
         self.assertEqual(seen["argv"][-3:-1], ["/bin/sh", "-c"])
-        self.assertIn("apk add --no-cache nodejs", seen["argv"][-1])
+        self.assertIn("apk add --no-cache nodejs npm", seen["argv"][-1])
         # resolv.conf written for apk DNS (minirootfs ships none).
         rootfs = (Path(self.tmp.name) / "containers" / "node-alpine-1"
                   / "rootfs")
