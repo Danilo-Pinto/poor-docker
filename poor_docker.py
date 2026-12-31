@@ -198,6 +198,50 @@ def extract_rootfs(tarball: Path, rootfs: Path) -> None:
             tar.extractall(rootfs)
 
 
+def resolve_in_rootfs(rootfs: Path, path: str) -> Path:
+    """Resolve `path` (e.g. "/bin/sh") as it would resolve *inside*
+    the rootfs, without following symlinks out to the host.
+
+    Alpine's bin/sh is a symlink to the absolute /bin/busybox. On the
+    host that points at the host's /bin (no busybox on Termux), so
+    (rootfs / "bin/sh").exists() is False even after a perfect
+    extraction. Under proot it resolves inside the rootfs, so check
+    it that way: absolute symlink targets restart at the rootfs,
+    relative ones resolve against their parent directory (which also
+    covers a bin -> usr/bin layout).
+    """
+    rootfs = Path(rootfs)
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    current = rootfs
+    hops = 0
+    while parts:
+        part, parts = parts[0], parts[1:]
+        if part == "..":
+            if current != rootfs:
+                current = current.parent
+            continue
+        candidate = current / part
+        if candidate.is_symlink():
+            hops += 1
+            if hops > 40:
+                return candidate  # symlink loop; treat as missing
+            target = os.readlink(candidate)
+            target_parts = [p for p in target.split("/")
+                            if p not in ("", ".")]
+            if os.path.isabs(target):
+                current = rootfs
+            # else: relative to candidate's parent, i.e. `current`
+            parts = target_parts + parts
+        else:
+            current = candidate
+    return current
+
+
+def has_bin_sh(rootfs: Path) -> bool:
+    """True if /bin/sh exists inside the rootfs (rootfs-aware)."""
+    return resolve_in_rootfs(rootfs, "/bin/sh").is_file()
+
+
 def unique_name(image: str) -> str:
     base = re.sub(r"[^a-zA-Z0-9_.-]+", "-", image).strip("-") or "container"
     n = 1
@@ -267,7 +311,7 @@ def build_command(state: dict, command: list[str], no_proot: bool) -> list[str]:
     """Wrap the command in proot when possible, else run it directly."""
     rootfs = Path(state["rootfs"])
     proot = shutil.which("proot")
-    if not no_proot and proot and (rootfs / "bin" / "sh").exists():
+    if not no_proot and proot and has_bin_sh(rootfs):
         return [proot, "-R", str(rootfs), "-w", "/", "--"] + command
     if not no_proot:
         reason = "proot not found" if not proot else "rootfs has no /bin/sh yet"
@@ -279,8 +323,27 @@ def build_command(state: dict, command: list[str], no_proot: bool) -> list[str]:
     return command
 
 
-def start_container(state: dict, command: list[str], no_proot: bool) -> int:
-    """Start `command` in the background; print the PID. Returns exit code."""
+def start_container(state: dict, command: list[str], no_proot: bool,
+                    strict: bool = False) -> int:
+    """Start `command` in the background; print the PID. Returns exit code.
+
+    strict=True (image mode): never silently fall back to running on
+    the host. If proot or /bin/sh is missing, fail loudly instead --
+    a host fallback looks like it worked while running the wrong
+    userland (or no apk/node at all).
+    """
+    if strict and not no_proot:
+        rootfs = Path(state["rootfs"])
+        if not has_bin_sh(rootfs):
+            return fail(
+                f"rootfs {rootfs} has no /bin/sh; extraction looks "
+                "incomplete, not starting on the host"
+            )
+        if not shutil.which("proot"):
+            return fail(
+                "proot not found (pkg install proot); "
+                "not starting on the host"
+            )
     argv = build_command(state, command, no_proot)
     # nohup semantics: survive the terminal closing. Prefer the real
     # nohup binary when present; start_new_session detaches either way.
@@ -347,10 +410,23 @@ def run_image(args: argparse.Namespace, image: str,
     except (RuntimeError, tarfile.TarError, OSError) as exc:
         return fail(str(exc))
 
+    if not has_bin_sh(rootfs):
+        # Incomplete extraction (truncated/corrupt cached tarball is
+        # the usual cause). Fail loudly, drop the half-made container
+        # and the cached tarball so a retry re-downloads, instead of
+        # silently running the command on the host.
+        shutil.rmtree(container_dir(name), ignore_errors=True)
+        tarball.unlink(missing_ok=True)
+        return fail(
+            f"extracted rootfs has no /bin/sh ({rootfs}); the Alpine "
+            "tarball looks incomplete, cache cleared -- run again to "
+            "re-download"
+        )
+
     state = create_container(name, image, rootfs)
     print(name)  # like Docker printing the new container id/name
     return start_container(state, image_command(image, command),
-                           args.no_proot)
+                           args.no_proot, strict=True)
 
 
 def cmd_run(args: argparse.Namespace) -> int:

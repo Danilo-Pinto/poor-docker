@@ -168,18 +168,22 @@ class MiniDockerTest(unittest.TestCase):
         with tarfile.open(path, "w:gz") as tar:
             for name, data in (
                 ("etc/os-release", b'NAME="Alpine Linux"\n'),
-                ("bin/sh", b"#!/bin/sh\n"),
+                ("bin/busybox", b"#!/bin/sh\n"),
             ):
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 info.mode = 0o755
                 tar.addfile(info, io.BytesIO(data))
-            # Alpine busybox applets are absolute symlinks; extraction
-            # must accept them (they resolve inside the rootfs).
-            link = tarfile.TarInfo("bin/chown")
-            link.type = tarfile.SYMTYPE
-            link.linkname = "/bin/busybox"
-            tar.addfile(link)
+            # Real Alpine layout: bin/sh (and every applet) is an
+            # absolute symlink to /bin/busybox. On the host that
+            # resolves to the host's /bin, so a naive
+            # (rootfs/"bin/sh").exists() is False; the check must
+            # resolve inside the rootfs.
+            for applet in ("bin/sh", "bin/chown"):
+                link = tarfile.TarInfo(applet)
+                link.type = tarfile.SYMTYPE
+                link.linkname = "/bin/busybox"
+                tar.addfile(link)
         self.env["POOR_DOCKER_ALPINE_URL"] = path.as_uri()
         return path
 
@@ -242,11 +246,63 @@ class MiniDockerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[0], "alpine-2")
 
+    def test_run_image_incomplete_tarball_fails_loudly(self):
+        # Tarball without /bin/sh: must fail, not fall back to host,
+        # and must not leave a half-made container behind.
+        path = Path(self.tmp.name) / "alpine-minirootfs-test.tar.gz"
+        with tarfile.open(path, "w:gz") as tar:
+            data = b'NAME="Alpine Linux"\n'
+            info = tarfile.TarInfo("etc/os-release")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        self.env["POOR_DOCKER_ALPINE_URL"] = path.as_uri()
+        result = self.cli("run", "node:alpine")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no /bin/sh", result.stderr)
+        self.assertNotIn("directly on the host", result.stderr)
+        self.assertNotIn("node-alpine-1", self.cli("ps", "-a").stdout)
+        self.assertFalse(
+            (Path(self.tmp.name) / "containers" / "node-alpine-1").exists())
+
     def test_run_unknown_image_fails(self):
         result = self.cli("run", "ubuntu:latest")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unknown image", result.stderr)
         self.assertIn("node:alpine", result.stderr)
+
+
+class HasBinShTest(unittest.TestCase):
+    """Rootfs-aware /bin/sh check (Alpine symlink layouts)."""
+
+    def setUp(self):
+        sys.path.insert(0, str(CLI.parent))
+        import poor_docker
+        self.pd = poor_docker
+        self.tmp = tempfile.TemporaryDirectory()
+        self.rootfs = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_absolute_symlink_to_busybox(self):
+        (self.rootfs / "bin").mkdir()
+        (self.rootfs / "bin/busybox").write_bytes(b"x")
+        os.symlink("/bin/busybox", self.rootfs / "bin/sh")
+        # The bug: host-side exists() follows to the host's /bin.
+        self.assertTrue(self.pd.has_bin_sh(self.rootfs))
+
+    def test_bin_symlink_to_usr_bin(self):
+        (self.rootfs / "usr/bin").mkdir(parents=True)
+        (self.rootfs / "usr/bin/busybox").write_bytes(b"x")
+        os.symlink("/bin/busybox", self.rootfs / "usr/bin/sh")
+        os.symlink("usr/bin", self.rootfs / "bin")
+        self.assertTrue(self.pd.has_bin_sh(self.rootfs))
+
+    def test_missing_or_broken_sh(self):
+        self.assertFalse(self.pd.has_bin_sh(self.rootfs))
+        (self.rootfs / "bin").mkdir()
+        os.symlink("/bin/busybox", self.rootfs / "bin/sh")  # no busybox
+        self.assertFalse(self.pd.has_bin_sh(self.rootfs))
 
 
 if __name__ == "__main__":
