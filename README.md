@@ -6,7 +6,7 @@ real Docker, so this prototype fakes the container experience in user
 space: each "container" is a root filesystem directory plus a state
 file, and commands run in the background detached from the terminal.
 
-**Prototype status:** `create`, `ps`, `run`, and `stop` work, including
+**Prototype status:** `create`, `ps`, `run`, `stop`, and `rm` work, including
 Docker-like `run <image>` with automatic Alpine download. Dockerfile
 build is not implemented yet.
 
@@ -58,6 +58,11 @@ cat ~/.poor-docker/logs/node-alpine-1.log
 
 # Stop it
 ./poor-docker stop node-alpine-1
+
+# Delete it (container dir + log). A running container is refused;
+# rm -f stops it first. Several names work too: rm -f a b c
+./poor-docker rm node-alpine-1
+./poor-docker rm -f web
 ```
 
 With no command, the container just stays up (`tail -f /dev/null`).
@@ -129,5 +134,5 @@ python3 -m unittest discover -s tests -v
 - `build` from a Dockerfile-like file (FROM / RUN / COPY subset),
   executing each step inside the rootfs via proot
 - More images (python:alpine, ...) on top of the Alpine base
-- `logs`, `exec`, `rm`
+- `logs`, `exec`
 - Volumes via proot bind mounts (`-v host:container`)

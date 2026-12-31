@@ -9,6 +9,7 @@ Prototype scope:
                            node:alpine (Alpine minirootfs + apk nodejs)
   run <name> -- <cmd...>   start an existing container in the background
   stop <name>              stop a running container
+  rm [-f] <name>           remove a container (-f stops it first)
 
 This is NOT real Docker. There is no kernel isolation (no namespaces,
 no cgroups): proot only fakes a root filesystem in user space. Android
@@ -31,6 +32,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,6 +107,14 @@ def pid_alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
+    # A zombie is dead even though kill(pid, 0) still succeeds; its
+    # parent may never reap it (detached background process).
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        if stat.rsplit(")", 1)[1].split()[0] == "Z":
+            return False
+    except (OSError, IndexError):
+        pass
     return True
 
 
@@ -469,6 +479,31 @@ def cmd_run(args: argparse.Namespace) -> int:
     return start_container(state, command, args.no_proot)
 
 
+def terminate(state: dict) -> None:
+    """SIGTERM the container's process group, SIGKILL if it lingers."""
+    pid = state.get("pid")
+    if not pid_alive(pid):
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+    for _ in range(50):
+        if not pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     state = load_state(args.name)
     if state is None:
@@ -476,17 +511,48 @@ def cmd_stop(args: argparse.Namespace) -> int:
     state = refresh(state)
     if state["status"] != "running":
         return fail(f"container {args.name!r} is not running")
-    try:
-        os.killpg(os.getpgid(state["pid"]), signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        try:
-            os.kill(state["pid"], signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+    terminate(state)
     state["status"] = "exited"
     save_state(state)
     print(args.name)
     return 0
+
+
+def remove_container(name: str, force: bool) -> int:
+    if not NAME_RE.match(name):
+        return fail(f"invalid container name {name!r}")
+    state = load_state(name)
+    if state is None:
+        return fail(f"no such container: {name!r}")
+    state = refresh(state)
+    if state["status"] == "running":
+        if not force:
+            return fail(
+                f"container {name!r} is running; stop it first "
+                f"or use rm -f {name}"
+            )
+        terminate(state)
+
+    # Only ever delete inside our own containers/ dir. A rootfs given
+    # via `create --rootfs` lives outside it and is left untouched.
+    target = container_dir(name)
+    if target.resolve().parent != containers_dir().resolve():
+        return fail(f"refusing to remove {target}: outside containers dir")
+    shutil.rmtree(target)
+
+    log = Path(state.get("log") or logs_dir() / f"{name}.log")
+    if log.resolve().parent == logs_dir().resolve():
+        log.unlink(missing_ok=True)
+    print(name)
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    result = 0
+    for name in args.names:
+        if remove_container(name, args.force) != 0:
+            result = 1
+    return result
 
 
 def parse_run(rest: list[str]) -> argparse.Namespace | None:
@@ -580,6 +646,13 @@ def main(argv: list[str] | None = None) -> int:
     p_stop = sub.add_parser("stop", help="stop a running container")
     p_stop.add_argument("name")
     p_stop.set_defaults(func=cmd_stop)
+
+    p_rm = sub.add_parser("rm", help="remove a container")
+    p_rm.add_argument("-f", "--force", action="store_true",
+                      help="stop the container first if it is running")
+    p_rm.add_argument("names", nargs="+", metavar="name",
+                      help="container name(s) to remove")
+    p_rm.set_defaults(func=cmd_rm)
 
     args = parser.parse_args(argv)
     return args.func(args)

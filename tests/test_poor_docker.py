@@ -160,6 +160,88 @@ class MiniDockerTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not running", result.stderr)
 
+    # ------------------------------------------------------------------ rm
+
+    def test_rm_created_container(self):
+        self.create()
+        log = Path(self.tmp.name) / "logs" / "demo.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("hi\n", encoding="utf-8")
+        result = self.cli("rm", "demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "demo")
+        self.assertFalse(
+            (Path(self.tmp.name) / "containers" / "demo").exists())
+        self.assertFalse(log.exists())
+        self.assertNotIn("demo", self.cli("ps", "-a").stdout)
+
+    def test_rm_unknown_container_fails(self):
+        result = self.cli("rm", "ghost")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no such container", result.stderr)
+
+    def test_rm_invalid_name_fails(self):
+        result = self.cli("rm", "../evil")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid container name", result.stderr)
+
+    def test_rm_running_refused_then_force_removes(self):
+        self.create()
+        run = self.cli("run", "demo", "--no-proot", "--", *SLEEP)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        pid = int(run.stdout.strip())
+
+        refused = self.cli("rm", "demo")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("is running", refused.stderr)
+        self.assertIn("rm -f", refused.stderr)
+        os.kill(pid, 0)  # still alive, container untouched
+        self.assertIn("demo", self.cli("ps").stdout)
+
+        forced = self.cli("rm", "-f", "demo")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertEqual(forced.stdout.strip(), "demo")
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            # Zombie counts as dead; check /proc state too.
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("background process still alive after rm -f")
+        self.assertFalse(
+            (Path(self.tmp.name) / "containers" / "demo").exists())
+        self.assertNotIn("demo", self.cli("ps", "-a").stdout)
+
+    def test_rm_keeps_external_rootfs(self):
+        rootfs = Path(self.tmp.name) / "my-rootfs"
+        (rootfs / "bin").mkdir(parents=True)
+        (rootfs / "bin" / "keep-me").write_text("x", encoding="utf-8")
+        self.assertEqual(
+            self.create("custom", "--rootfs", str(rootfs)).returncode, 0)
+        result = self.cli("rm", "custom")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((rootfs / "bin" / "keep-me").is_file())
+        self.assertNotIn("custom", self.cli("ps", "-a").stdout)
+
+    def test_rm_multiple_names(self):
+        self.create("one")
+        self.create("two")
+        result = self.cli("rm", "one", "ghost", "two")
+        self.assertNotEqual(result.returncode, 0)  # ghost failed
+        self.assertIn("one", result.stdout)
+        self.assertIn("two", result.stdout)
+        ps_all = self.cli("ps", "-a").stdout
+        self.assertNotIn("one", ps_all)
+        self.assertNotIn("two", ps_all)
+
     # ------------------------------------------------------ run <image>
 
     def fake_alpine_tarball(self):
