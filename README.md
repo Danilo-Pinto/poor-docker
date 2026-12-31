@@ -52,6 +52,10 @@ cat ~/.poor-docker/logs/node-alpine-1.log
 # Name it yourself, and/or give it a command
 ./poor-docker run --name web node:alpine -- node -e 'console.log("hi")'
 
+# A mini Express server. App files live in $HOME/app (Termux home),
+# never in /app -- Android blocks root paths.
+./poor-docker run --name web node:alpine -- /bin/sh -c 'mkdir -p $HOME/app && cd $HOME/app && npm init -y && npm i express && node index.js'
+
 # List running containers (add -a to see all)
 ./poor-docker ps
 ./poor-docker ps -a
@@ -110,7 +114,11 @@ cd -
 ```
 
 When proot is available and the rootfs contains `/bin/sh`, `run`
-executes the command as `proot -R <rootfs> -w / <command>`.
+executes the command as `proot -R <rootfs> -w $HOME/app <command>`.
+The working directory is `$HOME/app` in your Termux home (created if
+missing, bound into the container by proot `-R`). Never put user
+files in root paths like `/app`: on Android that resolves to the
+Android root, which is blocked. Always use `$HOME/app`.
 Otherwise it warns and runs the command directly on the host.
 `--no-proot` forces host execution:
 

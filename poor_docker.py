@@ -317,13 +317,28 @@ def cmd_ps(args: argparse.Namespace) -> int:
     return 0
 
 
+def app_dir() -> Path:
+    """$HOME/app in the Termux home -- the container working directory.
+
+    Never use root paths like /app for user files: on Android that
+    resolves to the Android root, which is blocked. $HOME is the
+    Termux home, and proot -R binds it into the container, so
+    $HOME/app is writable inside and visible outside.
+    """
+    path = Path.home() / "app"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def build_command(state: dict, command: list[str], no_proot: bool) -> list[str]:
     """Wrap the command in proot when possible, else run it directly."""
     rootfs = Path(state["rootfs"])
     proot = shutil.which("proot")
     if not no_proot and proot and has_bin_sh(rootfs):
         # No "--" separator: proot rejects it ("unknown option '--'").
-        return [proot, "-R", str(rootfs), "-w", "/"] + command
+        # Working directory is $HOME/app (Termux home), never "/":
+        # root paths like /app hit the blocked Android root.
+        return [proot, "-R", str(rootfs), "-w", str(app_dir())] + command
     if not no_proot:
         reason = "proot not found" if not proot else "rootfs has no /bin/sh yet"
         print(

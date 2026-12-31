@@ -412,10 +412,14 @@ class BuildCommandTest(unittest.TestCase):
                 state, ["/bin/sh", "-c", "node index.js"], no_proot=False)
         self.assertEqual(
             argv,
-            ["/usr/bin/proot", "-R", str(self.rootfs), "-w", "/",
+            ["/usr/bin/proot", "-R", str(self.rootfs), "-w",
+             str(Path.home() / "app"),
              "/bin/sh", "-c", "node index.js"],
         )
         self.assertNotIn("--", argv)
+        # Working dir is $HOME/app (Termux home), never Android root.
+        self.assertTrue((Path.home() / "app").is_dir())
+        self.assertNotEqual(argv[argv.index("-w") + 1], "/")
 
 
 if __name__ == "__main__":
