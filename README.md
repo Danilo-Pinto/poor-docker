@@ -6,8 +6,9 @@ real Docker, so this prototype fakes the container experience in user
 space: each "container" is a root filesystem directory plus a state
 file, and commands run in the background detached from the terminal.
 
-**Prototype status:** `create`, `ps`, `run`, and `stop` work. Image
-download/build (Dockerfile support) is not implemented yet.
+**Prototype status:** `create`, `ps`, `run`, and `stop` work, including
+Docker-like `run <image>` with automatic Alpine download. Dockerfile
+build is not implemented yet.
 
 ## Honest limits
 
@@ -32,15 +33,44 @@ download/build (Dockerfile support) is not implemented yet.
 
 ## Usage
 
+Like Docker, `run <image>` pulls, creates and starts a container in
+the background. Supported images: `alpine` and `node:alpine` (aliases:
+`alpine:latest`, `node`, `node:latest`). There is no registry behind
+this: every image is the Alpine minirootfs (aarch64 on phones),
+downloaded once and cached in `~/.poor-docker/images/`; `node` images
+run `apk add --no-cache nodejs` inside the container on start.
+
 ```sh
-# Create a container (rootfs skeleton + state file)
-./poor-docker create demo
+# Pull Alpine (first time only), create + start in the background.
+# Prints the container name (alpine-1, alpine-2, ...) and its PID.
+./poor-docker run alpine
+
+# Same, with Node.js installed via apk; check the log for `node -v`
+./poor-docker run node:alpine
+cat ~/.poor-docker/logs/node-alpine-1.log
+
+# Name it yourself, and/or give it a command
+./poor-docker run --name web node:alpine -- node -e 'console.log("hi")'
 
 # List running containers (add -a to see all)
 ./poor-docker ps
 ./poor-docker ps -a
 
-# Start a command in the background (prints the PID)
+# Stop it
+./poor-docker stop node-alpine-1
+```
+
+With no command, the container just stays up (`tail -f /dev/null`).
+If `apk add` fails, the container still stays up so you can read the
+error in its log instead of it vanishing.
+
+The lower-level flow still works too:
+
+```sh
+# Create a container (rootfs skeleton + state file, no download)
+./poor-docker create demo
+
+# Start a command in an existing container (prints the PID)
 ./poor-docker run demo -- /bin/sh -c 'sleep 60'
 
 # Stop it
@@ -51,17 +81,18 @@ State lives in `~/.poor-docker` (override with `POOR_DOCKER_HOME`):
 
 ```
 ~/.poor-docker/
-  containers/<name>/state.json   metadata: image, status, PID, command
-  containers/<name>/rootfs/      the container root filesystem
-  logs/<name>.log                stdout/stderr of the background command
+  images/alpine-minirootfs-*.tar.gz   cached download, reused by run
+  containers/<name>/state.json        metadata: image, status, PID, command
+  containers/<name>/rootfs/           the container root filesystem
+  logs/<name>.log                     stdout/stderr of the background command
 ```
 
 ## Giving a container a real userland
 
-`create` only makes an empty rootfs skeleton — no image is downloaded.
-To run real commands under proot, extract an Alpine minirootfs into
-the container's rootfs (or point `--rootfs` at one you already have,
-for example a proot-distro install):
+`run <image>` does this for you. Manually: `create` only makes an
+empty rootfs skeleton, so extract an Alpine minirootfs into it (or
+point `--rootfs` at one you already have, for example a proot-distro
+install):
 
 ```sh
 ./poor-docker create demo
@@ -97,6 +128,6 @@ python3 -m unittest discover -s tests -v
 
 - `build` from a Dockerfile-like file (FROM / RUN / COPY subset),
   executing each step inside the rootfs via proot
-- Image download (Alpine minirootfs) on `create`
+- More images (python:alpine, ...) on top of the Alpine base
 - `logs`, `exec`, `rm`
 - Volumes via proot bind mounts (`-v host:container`)

@@ -1,9 +1,11 @@
 """Tests for the poor-docker prototype CLI (subprocess level)."""
 
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -157,6 +159,94 @@ class MiniDockerTest(unittest.TestCase):
         result = self.cli("stop", "demo")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not running", result.stderr)
+
+    # ------------------------------------------------------ run <image>
+
+    def fake_alpine_tarball(self):
+        """Local minirootfs stand-in; download is mocked via file:// URL."""
+        path = Path(self.tmp.name) / "alpine-minirootfs-test.tar.gz"
+        with tarfile.open(path, "w:gz") as tar:
+            for name, data in (
+                ("etc/os-release", b'NAME="Alpine Linux"\n'),
+                ("bin/sh", b"#!/bin/sh\n"),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o755
+                tar.addfile(info, io.BytesIO(data))
+            # Alpine busybox applets are absolute symlinks; extraction
+            # must accept them (they resolve inside the rootfs).
+            link = tarfile.TarInfo("bin/chown")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/bin/busybox"
+            tar.addfile(link)
+        self.env["POOR_DOCKER_ALPINE_URL"] = path.as_uri()
+        return path
+
+    def run_image(self, *args):
+        result = self.cli("run", *args)
+        if result.returncode == 0:
+            self.created.append(result.stdout.strip().splitlines()[0])
+        return result
+
+    def test_run_alpine_downloads_creates_and_ps_shows_it(self):
+        self.fake_alpine_tarball()
+        result = self.run_image("alpine", "--no-proot")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        name, pid = result.stdout.strip().splitlines()
+        self.assertEqual(name, "alpine-1")
+        os.kill(int(pid), 0)
+
+        rootfs = Path(self.tmp.name) / "containers" / name / "rootfs"
+        self.assertIn("Alpine", (rootfs / "etc/os-release").read_text())
+        state = self.state(name)
+        self.assertEqual(state["image"], "alpine")
+        self.assertEqual(state["status"], "running")
+
+        ps = self.cli("ps")
+        self.assertIn("alpine-1", ps.stdout)
+        self.assertIn("running", ps.stdout)
+        self.assertIn(pid, ps.stdout)
+
+    def test_run_node_alpine_installs_nodejs_and_stays_up(self):
+        self.fake_alpine_tarball()
+        result = self.run_image("node:alpine", "--no-proot")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        name, pid = result.stdout.strip().splitlines()
+        self.assertEqual(name, "node-alpine-1")
+        os.kill(int(pid), 0)
+
+        state = self.state(name)
+        self.assertEqual(state["image"], "node:alpine")
+        # apk step is part of the recorded container command.
+        self.assertIn("apk add --no-cache nodejs", state["command"][2])
+        self.assertIn("node-alpine-1", self.cli("ps").stdout)
+
+    def test_run_image_with_name_and_custom_command(self):
+        self.fake_alpine_tarball()
+        result = self.run_image("--name", "web", "alpine", "--no-proot",
+                                "--", *SLEEP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[0], "web")
+        self.assertIn("web", self.cli("ps").stdout)
+        # Same --name again is refused, like Docker.
+        again = self.cli("run", "--name", "web", "alpine", "--no-proot")
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("already exists", again.stderr)
+
+    def test_run_image_uses_cached_tarball(self):
+        tarball = self.fake_alpine_tarball()
+        self.assertEqual(self.run_image("alpine", "--no-proot").returncode, 0)
+        tarball.unlink()  # second run must come from the cache
+        result = self.run_image("alpine", "--no-proot")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[0], "alpine-2")
+
+    def test_run_unknown_image_fails(self):
+        result = self.cli("run", "ubuntu:latest")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown image", result.stderr)
+        self.assertIn("node:alpine", result.stderr)
 
 
 if __name__ == "__main__":

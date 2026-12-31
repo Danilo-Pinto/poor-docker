@@ -4,7 +4,10 @@
 Prototype scope:
   create <name>            create a container (rootfs dir + state file)
   ps [-a]                  list running containers (or all with -a)
-  run <name> -- <cmd...>   start a container command in the background
+  run <image>              download (once, cached), create and start a
+                           container in the background; images: alpine,
+                           node:alpine (Alpine minirootfs + apk nodejs)
+  run <name> -- <cmd...>   start an existing container in the background
   stop <name>              stop a running container
 
 This is NOT real Docker. There is no kernel isolation (no namespaces,
@@ -20,15 +23,33 @@ State lives in $POOR_DOCKER_HOME (default: ~/.poor-docker):
 import argparse
 import json
 import os
+import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+# Supported images. Every image is the Alpine minirootfs; "node" images
+# additionally run `apk add nodejs` inside the container on start.
+# This is not a registry: there are no layers, tags are just aliases.
+ALPINE_VERSION = "3.20.3"
+IMAGES = {
+    "alpine": {"packages": []},
+    "alpine:latest": {"packages": []},
+    "node": {"packages": ["nodejs"]},
+    "node:alpine": {"packages": ["nodejs"]},
+    "node:latest": {"packages": ["nodejs"]},
+}
+# Keep the container alive in the background when no command is given.
+DEFAULT_COMMAND = ["/bin/sh", "-c", "exec tail -f /dev/null"]
 
 
 def home() -> Path:
@@ -108,6 +129,99 @@ def all_states() -> list[dict]:
     return states
 
 
+def images_dir() -> Path:
+    return home() / "images"
+
+
+def alpine_url() -> str:
+    """Alpine minirootfs tarball URL (POOR_DOCKER_ALPINE_URL overrides,
+    which is also how tests point at a local file:// tarball)."""
+    override = os.environ.get("POOR_DOCKER_ALPINE_URL")
+    if override:
+        return override
+    arch = {"aarch64": "aarch64", "arm64": "aarch64",
+            "x86_64": "x86_64", "amd64": "x86_64"}.get(
+                platform.machine().lower(), "aarch64")
+    branch = "v" + ".".join(ALPINE_VERSION.split(".")[:2])
+    return (
+        f"https://dl-cdn.alpinelinux.org/alpine/{branch}/releases/{arch}/"
+        f"alpine-minirootfs-{ALPINE_VERSION}-{arch}.tar.gz"
+    )
+
+
+def download_alpine() -> Path:
+    """Download the Alpine minirootfs once and cache it under images/."""
+    url = alpine_url()
+    tarball = images_dir() / Path(url.split("?")[0]).name
+    if tarball.is_file() and tarball.stat().st_size > 0:
+        return tarball
+    images_dir().mkdir(parents=True, exist_ok=True)
+    print(f"Pulling alpine ({url}) ...", file=sys.stderr)
+    tmp = tarball.with_suffix(tarball.suffix + ".tmp")
+    try:
+        with urllib.request.urlopen(url) as response, open(tmp, "wb") as out:
+            shutil.copyfileobj(response, out)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"could not download Alpine minirootfs: {exc}")
+    tmp.replace(tarball)
+    return tarball
+
+
+def extract_rootfs(tarball: Path, rootfs: Path) -> None:
+    rootfs.mkdir(parents=True, exist_ok=True)
+    base = rootfs.resolve()
+
+    def rootfs_filter(member: tarfile.TarInfo, dest: str):
+        # The stock "data" filter rejects Alpine: busybox applets are
+        # symlinks to absolute paths (/bin/busybox), which are correct
+        # inside the rootfs under proot. Allow those, but still refuse
+        # names escaping the rootfs and skip device/fifo nodes (they
+        # cannot be created without root and proot binds /dev anyway).
+        # Lexical check only: resolve() would follow rootfs symlinks
+        # (e.g. var/run -> /run) and report a false escape.
+        target = Path(os.path.normpath(base / member.name))
+        if base != target and base not in target.parents:
+            raise RuntimeError(f"unsafe path in tarball: {member.name}")
+        if member.isdev() or member.isfifo():
+            return None
+        if member.islnk():  # hardlink target is rootfs-relative
+            member.linkname = member.linkname.lstrip("/")
+        return member
+
+    with tarfile.open(tarball, "r:*") as tar:
+        try:
+            tar.extractall(rootfs, filter=rootfs_filter)
+        except TypeError:  # very old Python without extraction filters
+            for member in tar.getmembers():
+                rootfs_filter(member, str(rootfs))
+            tar.extractall(rootfs)
+
+
+def unique_name(image: str) -> str:
+    base = re.sub(r"[^a-zA-Z0-9_.-]+", "-", image).strip("-") or "container"
+    n = 1
+    while state_path(f"{base}-{n}").exists():
+        n += 1
+    return f"{base}-{n}"
+
+
+def create_container(name: str, image: str, rootfs: Path) -> dict:
+    state = {
+        "name": name,
+        "image": image,
+        "rootfs": str(rootfs),
+        "status": "created",
+        "pid": None,
+        "command": None,
+        "created_at": now(),
+        "started_at": None,
+        "log": str(logs_dir() / f"{name}.log"),
+    }
+    save_state(state)
+    return state
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_create(args: argparse.Namespace) -> int:
@@ -125,24 +239,12 @@ def cmd_create(args: argparse.Namespace) -> int:
             return fail(f"rootfs directory does not exist: {rootfs}")
     else:
         rootfs = container_dir(args.name) / "rootfs"
-        # Skeleton only: no image is downloaded in this prototype.
-        # Extract an Alpine minirootfs tarball into this directory to
-        # get a real userland (see README).
+        # Skeleton only: `create` downloads nothing. Use `run <image>`
+        # for an auto-downloaded Alpine userland (see README).
         for sub in ("bin", "etc", "proc", "sys", "dev", "tmp", "root"):
             (rootfs / sub).mkdir(parents=True, exist_ok=True)
 
-    state = {
-        "name": args.name,
-        "image": args.image,
-        "rootfs": str(rootfs),
-        "status": "created",
-        "pid": None,
-        "command": None,
-        "created_at": now(),
-        "started_at": None,
-        "log": str(logs_dir() / f"{args.name}.log"),
-    }
-    save_state(state)
+    create_container(args.name, args.image, rootfs)
     print(args.name)
     return 0
 
@@ -177,21 +279,9 @@ def build_command(state: dict, command: list[str], no_proot: bool) -> list[str]:
     return command
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    command = args.command
-    if command and command[0] == "--":
-        command = command[1:]
-    if not command:
-        return fail("run needs a command, e.g. run <name> -- /bin/sh -c 'sleep 60'")
-
-    state = load_state(args.name)
-    if state is None:
-        return fail(f"no such container: {args.name!r} (create it first)")
-    state = refresh(state)
-    if state["status"] == "running":
-        return fail(f"container {args.name!r} is already running (pid {state['pid']})")
-
-    argv = build_command(state, command, args.no_proot)
+def start_container(state: dict, command: list[str], no_proot: bool) -> int:
+    """Start `command` in the background; print the PID. Returns exit code."""
+    argv = build_command(state, command, no_proot)
     # nohup semantics: survive the terminal closing. Prefer the real
     # nohup binary when present; start_new_session detaches either way.
     nohup = shutil.which("nohup")
@@ -221,6 +311,88 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def image_command(image: str, command: list[str]) -> list[str]:
+    """Command for a fresh image container.
+
+    Packages (nodejs for node images) are installed with apk first.
+    `;` instead of `&&` on purpose: if apk fails the container stays
+    up so the log can be inspected instead of vanishing instantly.
+    """
+    packages = IMAGES[image]["packages"]
+    if not packages:
+        return command or list(DEFAULT_COMMAND)
+    install = f"apk add --no-cache {' '.join(packages)}"
+    if command:
+        return ["/bin/sh", "-c", f"{install}; exec {shlex.join(command)}"]
+    check = "; node -v" if "nodejs" in packages else ""
+    return ["/bin/sh", "-c", f"{install}{check}; exec tail -f /dev/null"]
+
+
+def run_image(args: argparse.Namespace, image: str,
+              command: list[str]) -> int:
+    """Docker-like `run <image>`: pull (cached), create, start detached."""
+    if args.container_name:
+        if not NAME_RE.match(args.container_name):
+            return fail(f"invalid container name {args.container_name!r}")
+        if state_path(args.container_name).exists():
+            return fail(f"container {args.container_name!r} already exists")
+        name = args.container_name
+    else:
+        name = unique_name(image)
+
+    try:
+        tarball = download_alpine()
+        rootfs = container_dir(name) / "rootfs"
+        extract_rootfs(tarball, rootfs)
+    except (RuntimeError, tarfile.TarError, OSError) as exc:
+        return fail(str(exc))
+
+    state = create_container(name, image, rootfs)
+    print(name)  # like Docker printing the new container id/name
+    return start_container(state, image_command(image, command),
+                           args.no_proot)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+
+    # Image mode: `run alpine`, `run node:alpine [-- cmd...]`.
+    # A token with ':' can never be a container name (NAME_RE has no
+    # colon). A bare image name with a command still means the old
+    # `run <name> -- cmd` when a container with that name exists.
+    target = args.name
+    if target in IMAGES or ":" in target:
+        if not (command and target in IMAGES
+                and state_path(target).exists()):
+            if target not in IMAGES:
+                return fail(
+                    f"unknown image {target!r} "
+                    f"(supported: {', '.join(sorted(IMAGES))})"
+                )
+            return run_image(args, target, command)
+
+    if not command:
+        if state_path(target).exists():
+            return fail(
+                "run needs a command, e.g. run <name> -- "
+                "/bin/sh -c 'sleep 60', or run an image: run alpine"
+            )
+        return fail(
+            f"no such container or image: {target!r} "
+            f"(supported images: {', '.join(sorted(IMAGES))})"
+        )
+
+    state = load_state(target)
+    if state is None:
+        return fail(f"no such container: {target!r} (create it first)")
+    state = refresh(state)
+    if state["status"] == "running":
+        return fail(f"container {target!r} is already running (pid {state['pid']})")
+    return start_container(state, command, args.no_proot)
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     state = load_state(args.name)
     if state is None:
@@ -242,12 +414,15 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 
 def parse_run(rest: list[str]) -> argparse.Namespace | None:
-    """Parse `run [--no-proot] <name> [--] <command...>`.
+    """Parse `run [-d] [--name X] [--no-proot] <image|name> [--] <cmd...>`.
 
     Done by hand because argparse.REMAINDER would swallow the
     --no-proot flag when it appears after the container name.
+    -d/--detach is accepted for Docker familiarity; run is always
+    detached (background) in this prototype.
     """
     no_proot = False
+    container_name = None
     name = None
     command: list[str] = []
     i = 0
@@ -256,8 +431,13 @@ def parse_run(rest: list[str]) -> argparse.Namespace | None:
         if token == "--":
             command = rest[i + 1:]
             break
-        if token == "--no-proot" and name is None:
-            no_proot = True
+        if name is None and token in ("-d", "--detach"):
+            pass
+        elif name is None and token == "--name" and i + 1 < len(rest):
+            container_name = rest[i + 1]
+            i += 1
+        elif name is None and token.startswith("--name="):
+            container_name = token.split("=", 1)[1]
         elif token == "--no-proot" and not command:
             no_proot = True
         elif name is None:
@@ -268,7 +448,9 @@ def parse_run(rest: list[str]) -> argparse.Namespace | None:
         i += 1
     if name is None:
         return None
-    return argparse.Namespace(name=name, no_proot=no_proot, command=command)
+    return argparse.Namespace(name=name, no_proot=no_proot,
+                              container_name=container_name,
+                              command=command)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -279,7 +461,8 @@ def main(argv: list[str] | None = None) -> int:
     ):
         args = parse_run(argv[1:])
         if args is None:
-            return fail("run needs a container name")
+            return fail("run needs an image or container name, "
+                        "e.g. run alpine, run node:alpine")
         return cmd_run(args)
 
     parser = argparse.ArgumentParser(
@@ -302,12 +485,20 @@ def main(argv: list[str] | None = None) -> int:
                       help="show all containers, not only running ones")
     p_ps.set_defaults(func=cmd_ps)
 
-    p_run = sub.add_parser("run", help="start a container command in the background")
-    p_run.add_argument("name")
+    p_run = sub.add_parser(
+        "run",
+        help="run an image (alpine, node:alpine) or an existing "
+             "container, in the background")
+    p_run.add_argument("-d", "--detach", action="store_true",
+                       help="accepted; run is always detached")
+    p_run.add_argument("--name", dest="container_name",
+                       help="name for the new container (image mode)")
+    p_run.add_argument("name", help="image (alpine, node:alpine) or "
+                                    "existing container name")
     p_run.add_argument("--no-proot", action="store_true",
                        help="run the command directly on the host, without proot")
     p_run.add_argument("command", nargs=argparse.REMAINDER,
-                       help="command to run, after --")
+                       help="optional command to run, after --")
     p_run.set_defaults(func=cmd_run)
 
     p_stop = sub.add_parser("stop", help="stop a running container")
