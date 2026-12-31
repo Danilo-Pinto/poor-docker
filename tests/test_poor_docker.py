@@ -245,26 +245,40 @@ class MiniDockerTest(unittest.TestCase):
     # ------------------------------------------------------ run <image>
 
     def fake_alpine_tarball(self):
-        """Local minirootfs stand-in; download is mocked via file:// URL."""
+        """Local minirootfs stand-in; download is mocked via file:// URL.
+
+        Mirrors the real alpine-minirootfs-3.20.3-aarch64 layout
+        (verified against the actual tarball): ./-prefixed names,
+        bin/sh and every applet an absolute symlink to /bin/busybox,
+        musl loader in lib/, and NO etc/resolv.conf.
+        """
         path = Path(self.tmp.name) / "alpine-minirootfs-test.tar.gz"
         with tarfile.open(path, "w:gz") as tar:
-            for name, data in (
-                ("etc/os-release", b'NAME="Alpine Linux"\n'),
-                ("bin/busybox", b"#!/bin/sh\n"),
+            for name, data, mode in (
+                ("./etc/os-release", b'NAME="Alpine Linux"\n', 0o644),
+                ("./etc/apk/repositories",
+                 b"https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n",
+                 0o644),
+                ("./bin/busybox", b"\x7fELF fake busybox\n", 0o755),
+                ("./lib/ld-musl-aarch64.so.1", b"\x7fELF fake musl\n",
+                 0o755),
             ):
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
-                info.mode = 0o755
+                info.mode = mode
                 tar.addfile(info, io.BytesIO(data))
-            # Real Alpine layout: bin/sh (and every applet) is an
-            # absolute symlink to /bin/busybox. On the host that
-            # resolves to the host's /bin, so a naive
-            # (rootfs/"bin/sh").exists() is False; the check must
+            # Absolute symlinks: on the host these resolve to the
+            # host's /bin and /lib, so a naive
+            # (rootfs/"bin/sh").exists() is False; checks must
             # resolve inside the rootfs.
-            for applet in ("bin/sh", "bin/chown"):
-                link = tarfile.TarInfo(applet)
+            for name, target in (
+                ("./bin/sh", "/bin/busybox"),
+                ("./bin/chown", "/bin/busybox"),
+                ("./lib/libc.musl-aarch64.so.1", "ld-musl-aarch64.so.1"),
+            ):
+                link = tarfile.TarInfo(name)
                 link.type = tarfile.SYMTYPE
-                link.linkname = "/bin/busybox"
+                link.linkname = target
                 tar.addfile(link)
         self.env["POOR_DOCKER_ALPINE_URL"] = path.as_uri()
         return path
@@ -346,6 +360,49 @@ class MiniDockerTest(unittest.TestCase):
         self.assertFalse(
             (Path(self.tmp.name) / "containers" / "node-alpine-1").exists())
 
+    def test_run_image_via_proot_drops_ld_preload(self):
+        # Regression: on Termux, LD_PRELOAD=libtermux-exec.so made
+        # proot die with execve("/bin/sh"): No such file or
+        # directory. A fake proot records how it was invoked.
+        self.fake_alpine_tarball()
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir()
+        record = Path(self.tmp.name) / "proot-record.json"
+        fake = bindir / "proot"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            f"open({str(record)!r}, 'w').write(json.dumps("
+            "{'argv': sys.argv[1:], 'env': dict(os.environ)}))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8")
+        fake.chmod(0o755)
+        self.env["PATH"] = str(bindir) + os.pathsep + self.env["PATH"]
+        self.env["LD_PRELOAD"] = (
+            "/data/data/com.termux/files/usr/lib/libtermux-exec.so")
+        result = self.run_image("node:alpine")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for _ in range(50):
+            if record.is_file():
+                break
+            time.sleep(0.1)
+        seen = json.loads(record.read_text(encoding="utf-8"))
+        self.assertNotIn("LD_PRELOAD", seen["env"])
+        self.assertIn("--link2symlink", seen["argv"])
+        self.assertIn("-0", seen["argv"])
+        self.assertIn("-r", seen["argv"])
+        self.assertNotIn("-R", seen["argv"])
+        self.assertEqual(seen["argv"][-3:-1], ["/bin/sh", "-c"])
+        self.assertIn("apk add --no-cache nodejs", seen["argv"][-1])
+        # resolv.conf written for apk DNS (minirootfs ships none).
+        rootfs = (Path(self.tmp.name) / "containers" / "node-alpine-1"
+                  / "rootfs")
+        self.assertIn("nameserver",
+                      (rootfs / "etc/resolv.conf").read_text())
+        # Extraction preserved symlink + exec bit (real Alpine layout).
+        self.assertEqual(os.readlink(rootfs / "bin/sh"), "/bin/busybox")
+        self.assertTrue(os.access(rootfs / "bin/busybox", os.X_OK))
+
     def test_run_unknown_image_fails(self):
         result = self.cli("run", "ubuntu:latest")
         self.assertNotEqual(result.returncode, 0)
@@ -412,14 +469,53 @@ class BuildCommandTest(unittest.TestCase):
                 state, ["/bin/sh", "-c", "node index.js"], no_proot=False)
         self.assertEqual(
             argv,
-            ["/usr/bin/proot", "-R", str(self.rootfs), "-w",
-             str(Path.home() / "app"),
+            ["/usr/bin/proot", "--link2symlink", "-0",
+             "-r", str(self.rootfs),
+             "-b", "/dev", "-b", "/proc", "-b", "/sys",
+             "-b", str(Path.home()),
+             "-w", str(Path.home() / "app"),
              "/bin/sh", "-c", "node index.js"],
         )
         self.assertNotIn("--", argv)
+        self.assertNotIn("-R", argv)  # -R binds /tmp, /run/shm: no Android
         # Working dir is $HOME/app (Termux home), never Android root.
         self.assertTrue((Path.home() / "app").is_dir())
         self.assertNotEqual(argv[argv.index("-w") + 1], "/")
+
+    def test_guest_env_drops_termux_exec(self):
+        # The execve("/bin/sh") ENOENT bug: Termux's LD_PRELOAD
+        # (libtermux-exec.so) rewrites /bin/* to $PREFIX/bin/*, a
+        # path that does not exist inside the guest rootfs.
+        from unittest import mock
+        host_env = {
+            "LD_PRELOAD": "/data/data/com.termux/files/usr/lib/"
+                          "libtermux-exec.so",
+            "LD_LIBRARY_PATH": "/data/data/com.termux/files/usr/lib",
+            "TERMUX_EXEC__PROC_SELF_EXE": "/data/data/com.termux/"
+                                         "files/usr/bin/python",
+            "PATH": "/data/data/com.termux/files/usr/bin",
+            "HOME": "/data/data/com.termux/files/home",
+            "TERM": "xterm-256color",
+        }
+        with mock.patch.dict(os.environ, host_env, clear=True):
+            env = self.pd.guest_env()
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertNotIn("LD_LIBRARY_PATH", env)
+        self.assertNotIn("TERMUX_EXEC__PROC_SELF_EXE", env)
+        self.assertIn("/usr/bin", env["PATH"])
+        self.assertNotIn("com.termux", env["PATH"])
+        # HOME stays the Termux home (bound in at the same path).
+        self.assertEqual(env["HOME"], host_env["HOME"])
+        self.assertEqual(env["TERM"], "xterm-256color")
+
+    def test_ensure_resolv_conf(self):
+        # Real minirootfs has no etc/resolv.conf; apk DNS needs one.
+        self.pd.ensure_resolv_conf(self.rootfs)
+        resolv = self.rootfs / "etc/resolv.conf"
+        self.assertIn("nameserver", resolv.read_text())
+        resolv.write_text("nameserver 9.9.9.9\n")  # never overwrite
+        self.pd.ensure_resolv_conf(self.rootfs)
+        self.assertEqual(resolv.read_text(), "nameserver 9.9.9.9\n")
 
 
 if __name__ == "__main__":

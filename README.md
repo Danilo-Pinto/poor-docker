@@ -114,11 +114,18 @@ cd -
 ```
 
 When proot is available and the rootfs contains `/bin/sh`, `run`
-executes the command as `proot -R <rootfs> -w $HOME/app <command>`.
-The working directory is `$HOME/app` in your Termux home (created if
-missing, bound into the container by proot `-R`). Never put user
-files in root paths like `/app`: on Android that resolves to the
-Android root, which is blocked. Always use `$HOME/app`.
+executes the command as
+`proot --link2symlink -0 -r <rootfs> -b /dev -b /proc -b /sys -b $HOME -w $HOME/app <command>`,
+with `LD_PRELOAD` removed from the environment: Termux's
+libtermux-exec.so rewrites `/bin/*` to `$PREFIX/bin/*`, which does
+not exist inside the guest and makes proot die with
+`execve("/bin/sh"): No such file or directory`. The working
+directory is `$HOME/app` in your Termux home (created if missing,
+bound into the container at the same path). Never put user files in
+root paths like `/app`: on Android that resolves to the Android
+root, which is blocked. Always use `$HOME/app`. The Alpine
+minirootfs ships no `/etc/resolv.conf`, so one with public
+nameservers is written into the rootfs if missing (apk/npm DNS).
 Otherwise it warns and runs the command directly on the host.
 `--no-proot` forces host execution:
 

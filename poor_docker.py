@@ -322,23 +322,80 @@ def app_dir() -> Path:
 
     Never use root paths like /app for user files: on Android that
     resolves to the Android root, which is blocked. $HOME is the
-    Termux home, and proot -R binds it into the container, so
-    $HOME/app is writable inside and visible outside.
+    Termux home, and we bind it into the container at the same path,
+    so $HOME/app is writable inside and visible outside.
     """
     path = Path.home() / "app"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
+def use_proot(state: dict, no_proot: bool) -> bool:
+    return (not no_proot and shutil.which("proot") is not None
+            and has_bin_sh(Path(state["rootfs"])))
+
+
+def guest_env() -> dict:
+    """Environment for the proot/guest process.
+
+    Critical: drop LD_PRELOAD. Termux sets it to libtermux-exec.so,
+    whose execve() wrapper rewrites /bin/* and /usr/bin/* to
+    $PREFIX/bin/* -- inside proot that turns the guest's /bin/sh
+    into a Termux-prefix path that does not exist in the rootfs, and
+    proot dies with execve("/bin/sh"): No such file or directory
+    even though the extraction is perfect. proot-distro unsets it
+    for the same reason. LD_LIBRARY_PATH (Termux bionic libs) would
+    likewise poison the guest's musl loader, and the host PATH
+    points at $PREFIX/bin, which is not in the guest.
+    """
+    env = dict(os.environ)
+    for var in ("LD_PRELOAD", "LD_LIBRARY_PATH",
+                "TERMUX_EXEC__PROC_SELF_EXE"):
+        env.pop(var, None)
+    env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    env["SHELL"] = "/bin/sh"
+    env["USER"] = "root"      # matches proot -0 (fake root)
+    env["LOGNAME"] = "root"
+    env["TMPDIR"] = "/tmp"
+    # HOME stays the Termux home: it is bound into the guest at the
+    # same path, which is what makes $HOME/app work on both sides.
+    return env
+
+
+def ensure_resolv_conf(rootfs: Path) -> None:
+    """Alpine minirootfs ships no /etc/resolv.conf, so apk/npm DNS
+    would fail inside the guest. Write public resolvers if missing
+    or empty; never overwrite an existing one."""
+    resolv = rootfs / "etc" / "resolv.conf"
+    try:
+        if resolv.is_file() and resolv.stat().st_size > 0:
+            return
+        resolv.parent.mkdir(parents=True, exist_ok=True)
+        resolv.write_text(
+            "nameserver 1.1.1.1\nnameserver 8.8.8.8\n", encoding="utf-8")
+    except OSError:
+        pass  # best effort; apk error in the log will say DNS failed
+
+
 def build_command(state: dict, command: list[str], no_proot: bool) -> list[str]:
     """Wrap the command in proot when possible, else run it directly."""
     rootfs = Path(state["rootfs"])
     proot = shutil.which("proot")
-    if not no_proot and proot and has_bin_sh(rootfs):
+    if use_proot(state, no_proot):
         # No "--" separator: proot rejects it ("unknown option '--'").
-        # Working directory is $HOME/app (Termux home), never "/":
-        # root paths like /app hit the blocked Android root.
-        return [proot, "-R", str(rootfs), "-w", str(app_dir())] + command
+        # Explicit -r + binds instead of -R: -R also binds /tmp and
+        # /run/shm, which do not exist on Android. --link2symlink:
+        # Android forbids hard links, apk creates them. -0: fake
+        # root, apk refuses to install as a plain app uid.
+        # Working directory is $HOME/app (Termux home, bound in at
+        # the same path), never "/": root paths like /app hit the
+        # blocked Android root.
+        home = str(Path.home())
+        return [proot, "--link2symlink", "-0",
+                "-r", str(rootfs),
+                "-b", "/dev", "-b", "/proc", "-b", "/sys",
+                "-b", home,
+                "-w", str(app_dir())] + command
     if not no_proot:
         reason = "proot not found" if not proot else "rootfs has no /bin/sh yet"
         print(
@@ -371,6 +428,12 @@ def start_container(state: dict, command: list[str], no_proot: bool,
                 "not starting on the host"
             )
     argv = build_command(state, command, no_proot)
+    # Guest env (no LD_PRELOAD!) only when proot actually wraps the
+    # command; host fallback keeps the Termux environment as-is.
+    env = None
+    if use_proot(state, no_proot):
+        ensure_resolv_conf(Path(state["rootfs"]))
+        env = guest_env()
     # nohup semantics: survive the terminal closing. Prefer the real
     # nohup binary when present; start_new_session detaches either way.
     nohup = shutil.which("nohup")
@@ -386,6 +449,7 @@ def start_container(state: dict, command: list[str], no_proot: bool,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=env,
         )
     except OSError as exc:
         return fail(f"could not start command: {exc}")
