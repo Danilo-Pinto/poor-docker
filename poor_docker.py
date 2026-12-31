@@ -322,7 +322,8 @@ def build_command(state: dict, command: list[str], no_proot: bool) -> list[str]:
     rootfs = Path(state["rootfs"])
     proot = shutil.which("proot")
     if not no_proot and proot and has_bin_sh(rootfs):
-        return [proot, "-R", str(rootfs), "-w", "/", "--"] + command
+        # No "--" separator: proot rejects it ("unknown option '--'").
+        return [proot, "-R", str(rootfs), "-w", "/"] + command
     if not no_proot:
         reason = "proot not found" if not proot else "rootfs has no /bin/sh yet"
         print(

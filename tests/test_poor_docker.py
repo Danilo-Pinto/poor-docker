@@ -387,5 +387,36 @@ class HasBinShTest(unittest.TestCase):
         self.assertFalse(self.pd.has_bin_sh(self.rootfs))
 
 
+class BuildCommandTest(unittest.TestCase):
+    """proot argv shape: proot rejects a "--" separator."""
+
+    def setUp(self):
+        sys.path.insert(0, str(CLI.parent))
+        import poor_docker
+        self.pd = poor_docker
+        self.tmp = tempfile.TemporaryDirectory()
+        self.rootfs = Path(self.tmp.name)
+        (self.rootfs / "bin").mkdir()
+        (self.rootfs / "bin/busybox").write_bytes(b"x")
+        os.symlink("/bin/busybox", self.rootfs / "bin/sh")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_proot_invocation_has_no_dash_dash(self):
+        from unittest import mock
+        state = {"rootfs": str(self.rootfs)}
+        with mock.patch.object(self.pd.shutil, "which",
+                               return_value="/usr/bin/proot"):
+            argv = self.pd.build_command(
+                state, ["/bin/sh", "-c", "node index.js"], no_proot=False)
+        self.assertEqual(
+            argv,
+            ["/usr/bin/proot", "-R", str(self.rootfs), "-w", "/",
+             "/bin/sh", "-c", "node index.js"],
+        )
+        self.assertNotIn("--", argv)
+
+
 if __name__ == "__main__":
     unittest.main()

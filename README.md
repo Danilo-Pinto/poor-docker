@@ -110,7 +110,7 @@ cd -
 ```
 
 When proot is available and the rootfs contains `/bin/sh`, `run`
-executes the command as `proot -R <rootfs> -w / -- <command>`.
+executes the command as `proot -R <rootfs> -w / <command>`.
 Otherwise it warns and runs the command directly on the host.
 `--no-proot` forces host execution:
 
