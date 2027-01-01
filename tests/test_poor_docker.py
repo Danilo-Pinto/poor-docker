@@ -1,5 +1,6 @@
 """Tests for the poor-docker prototype CLI (subprocess level)."""
 
+import argparse
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CLI = Path(__file__).resolve().parent.parent / "poor_docker.py"
 SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
@@ -403,10 +405,10 @@ class MiniDockerTest(unittest.TestCase):
         self.assertEqual(os.readlink(rootfs / "bin/sh"), "/bin/busybox")
         self.assertTrue(os.access(rootfs / "bin/busybox", os.X_OK))
 
-    def test_run_unknown_image_fails(self):
-        result = self.cli("run", "ubuntu:latest")
+    def test_run_invalid_image_name_fails_without_network(self):
+        result = self.cli("run", "Ubuntu!!:latest")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unknown image", result.stderr)
+        self.assertIn("invalid image name", result.stderr)
         self.assertIn("node:alpine", result.stderr)
 
 
@@ -520,3 +522,54 @@ class BuildCommandTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubPullTest(unittest.TestCase):
+    """Docker Hub pull path, network mocked out."""
+
+    def setUp(self):
+        sys.path.insert(0, str(CLI.parent))
+        import poor_docker
+        self.pd = poor_docker
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = os.environ.get("POOR_DOCKER_HOME")
+        os.environ["POOR_DOCKER_HOME"] = self.tmp.name
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("POOR_DOCKER_HOME", None)
+        else:
+            os.environ["POOR_DOCKER_HOME"] = self.old
+        self.tmp.cleanup()
+
+    def args(self, name=None):
+        return argparse.Namespace(container_name=name, no_proot=True)
+
+    def test_hub_run_uses_image_entrypoint(self):
+        started = {}
+
+        def fake_pull(image, rootfs):
+            rootfs.mkdir(parents=True)
+            return ["/hello"]
+
+        def fake_start(state, cmd, no_proot, strict=False):
+            started.update(state=state, cmd=cmd)
+            return 0
+
+        with mock.patch.object(self.pd, "pull_hub_image", fake_pull), \
+                mock.patch.object(self.pd, "start_container", fake_start):
+            rc = self.pd.run_hub(self.args(), "hello-world", [])
+        self.assertEqual(rc, 0)
+        self.assertEqual(started["cmd"], ["/hello"])
+        self.assertEqual(started["state"]["image"], "hello-world")
+
+    def test_hub_pull_failure_removes_container(self):
+        def fake_pull(image, rootfs):
+            rootfs.mkdir(parents=True)
+            raise RuntimeError("no arm64 version")
+
+        with mock.patch.object(self.pd, "pull_hub_image", fake_pull):
+            rc = self.pd.run_hub(self.args(), "some/image:1", [])
+        self.assertEqual(rc, 1)
+        self.assertEqual(
+            list((Path(self.tmp.name) / "containers").glob("*")), [])

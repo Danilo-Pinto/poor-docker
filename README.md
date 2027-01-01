@@ -34,11 +34,20 @@ build is not implemented yet.
 ## Usage
 
 Like Docker, `run <image>` pulls, creates and starts a container in
-the background. Supported images: `alpine` and `node:alpine` (aliases:
-`alpine:latest`, `node`, `node:latest`). There is no registry behind
-this: every image is the Alpine minirootfs (aarch64 on phones),
-downloaded once and cached in `~/.poor-docker/images/`; `node` images
-run `apk add --no-cache nodejs npm` inside the container on start.
+the background. Built-in images: `alpine` and `node:alpine` (aliases:
+`alpine:latest`, `node`, `node:latest`) -- the Alpine minirootfs
+(aarch64 on phones), downloaded once and cached in
+`~/.poor-docker/images/`; `node` images run
+`apk add --no-cache nodejs npm` inside the container on start.
+
+Any other name is pulled from Docker Hub (arm64 variant, layers
+extracted, image entrypoint run), so the official hello-world works
+with no hand-moving files:
+
+```sh
+./poor-docker run hello-world
+cat ~/.poor-docker/logs/hello-world-1.log   # Hello from Docker!
+```
 
 ```sh
 # Pull Alpine (first time only), create + start in the background.

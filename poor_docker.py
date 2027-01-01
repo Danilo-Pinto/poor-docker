@@ -5,8 +5,9 @@ Prototype scope:
   create <name>            create a container (rootfs dir + state file)
   ps [-a]                  list running containers (or all with -a)
   run <image>              download (once, cached), create and start a
-                           container in the background; images: alpine,
-                           node:alpine (Alpine minirootfs + apk nodejs)
+                           container in the background; built-in images:
+                           alpine, node:alpine; any other name is pulled
+                           (arm64) from Docker Hub, e.g. hello-world
   run <name> -- <cmd...>   start an existing container in the background
   stop <name>              stop a running container
   rm [-f] <name>           remove a container (-f stops it first)
@@ -22,6 +23,7 @@ State lives in $POOR_DOCKER_HOME (default: ~/.poor-docker):
 """
 
 import argparse
+import io
 import json
 import os
 import platform
@@ -533,13 +535,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not (command and target in IMAGES
                 and state_path(target).exists()):
             if target not in IMAGES:
-                return fail(
-                    f"unknown image {target!r} "
-                    f"(supported: {', '.join(sorted(IMAGES))})"
-                )
+                return run_hub(args, target, command)
             return run_image(args, target, command)
 
     if not command:
+        if target not in IMAGES and not state_path(target).exists():
+            return run_hub(args, target, command)
         if state_path(target).exists():
             return fail(
                 "run needs a command, e.g. run <name> -- "
@@ -673,6 +674,85 @@ def parse_run(rest: list[str]) -> argparse.Namespace | None:
     return argparse.Namespace(name=name, no_proot=no_proot,
                               container_name=container_name,
                               command=command)
+
+
+IMAGE_RE = re.compile(
+    r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$"
+)
+
+
+def run_hub(args, image, command):
+    """Pull a real (arm64) image from Docker Hub and run its entrypoint."""
+    if not IMAGE_RE.match(image):
+        return fail(
+            f"invalid image name {image!r} "
+            f"(built-in images: {', '.join(sorted(IMAGES))}; "
+            "or a Docker Hub name like hello-world or user/image:tag)"
+        )
+    name = args.container_name or unique_name(image)
+    if state_path(name).exists():
+        return fail(f"container {name!r} already exists")
+    rootfs = container_dir(name) / "rootfs"
+    try:
+        entry = pull_hub_image(image, rootfs)
+    except Exception as exc:
+        shutil.rmtree(container_dir(name), ignore_errors=True)
+        return fail(f"could not pull image {image!r}: {exc}")
+    state = create_container(name, image, rootfs)
+    print(name)
+    cmd = command or entry or list(DEFAULT_COMMAND)
+    return start_container(state, cmd, args.no_proot, strict=False)
+
+
+def _hub_get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+
+def pull_hub_image(image, rootfs):
+    """Download image layers from Docker Hub into rootfs (arm64).
+
+    Returns the image Entrypoint+Cmd. Raises on any failure; the
+    caller removes the half-made container.
+    """
+    repo, _, tag = image.partition(":")
+    tag = tag or "latest"
+    if "/" not in repo:
+        repo = "library/" + repo
+    token = json.loads(_hub_get(
+        "https://auth.docker.io/token?service=registry.docker.io"
+        f"&scope=repository:{repo}:pull"))["token"]
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Accept": ("application/vnd.oci.image.index.v1+json,"
+                   "application/vnd.docker.distribution.manifest.list.v2+json,"
+                   "application/vnd.oci.image.manifest.v1+json"),
+    }
+    manifest = json.loads(_hub_get(
+        f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}", headers))
+    if "manifests" in manifest:  # multi-arch index: pick arm64
+        arm = [m for m in manifest["manifests"]
+               if m.get("platform", {}).get("architecture")
+               in ("arm64", "aarch64")]
+        if not arm:
+            raise RuntimeError(f"image {image} has no arm64 version")
+        manifest = json.loads(_hub_get(
+            "https://registry-1.docker.io/v2/"
+            f"{repo}/manifests/{arm[0]['digest']}", headers))
+    rootfs.mkdir(parents=True, exist_ok=True)
+    for layer in manifest.get("layers", []):
+        data = _hub_get(
+            f"https://registry-1.docker.io/v2/{repo}/blobs/{layer['digest']}",
+            headers)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            tar.extractall(rootfs, filter="data")
+    config = json.loads(_hub_get(
+        "https://registry-1.docker.io/v2/"
+        f"{repo}/blobs/{manifest['config']['digest']}", headers))
+    cfg = config.get("config", {})
+    return (cfg.get("Entrypoint") or []) + (cfg.get("Cmd") or [])
 
 
 def main(argv: list[str] | None = None) -> int:
